@@ -1,0 +1,127 @@
+name: Generate HSK 7-9 Multi-Voice AI Audio
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'hsk79-data.js'
+      - '.github/workflows/generate-audio.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-audio:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Edge-TTS & Pydub
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install edge-tts pydub
+
+      - name: Generate Multi-Voice Neural MP3s (CN & TW)
+        run: |
+          python3 - << 'EOF'
+          import asyncio, json, os, re, tempfile
+          import edge_tts
+          from pydub import AudioSegment
+
+          VOICES = {
+              "cn": {
+                  "female": "zh-CN-XiaoxiaoNeural",   # Nữ chuẩn, tự nhiên
+                  "male":   "zh-CN-YunxiNeural",      # Nam trẻ, rõ ràng
+                  "news":   "zh-CN-YunjianNeural",    # Phát thanh viên / giảng viên
+              },
+              "tw": {
+                  "female": "zh-TW-HsiaoChenNeural",  # Nữ chuẩn Đài Loan
+                  "male":   "zh-TW-YunJheNeural",     # Nam chuẩn Đài Loan
+                  "news":   "zh-TW-HsiaoYuNeural",    # Đọc tin / bài giảng Đài Loan
+              }
+          }
+
+          with open("hsk79-data.js", "r", encoding="utf-8") as f:
+              content = f.read()
+
+          match = re.search(r'/\*\s*AUDIO_MANIFEST_START\s*(.*?)\s*AUDIO_MANIFEST_END\s*\*/', content, re.S)
+          if not match:
+              raise SystemExit("Không tìm thấy khối AUDIO_MANIFEST trong hsk79-data.js")
+
+          manifest = json.loads(match.group(1))
+          os.makedirs("audio/cn", exist_ok=True)
+          os.makedirs("audio/tw", exist_ok=True)
+
+          async def synth_to_file(text, voice, out_path, rate="+0%"):
+              for attempt in range(1, 5):
+                  try:
+                      comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+                      await comm.save(out_path)
+                      if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                          return
+                  except Exception as e:
+                      if attempt == 4:
+                          raise e
+                      await asyncio.sleep(2 * attempt)
+
+          async def process_item(item, accent):
+              item_id = item["id"]
+              out_path = f"audio/{accent}/{item_id}.mp3"
+              if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+                  return "skip"
+
+              key = "simp" if accent == "cn" else "trad"
+              try:
+                  if item.get("type") == "dialogue":
+                      combined = AudioSegment.empty()
+                      pause = AudioSegment.silent(duration=450)
+                      with tempfile.TemporaryDirectory() as tmp:
+                          for idx, line in enumerate(item.get("lines", [])):
+                              text = (line.get(key) or line.get("simp") or "").strip()
+                              if not text:
+                                  continue
+                              role = line.get("role", "female")
+                              voice = VOICES[accent].get(role, VOICES[accent]["female"])
+                              part_file = os.path.join(tmp, f"part_{idx}.mp3")
+                              await synth_to_file(text, voice, part_file)
+                              combined += AudioSegment.from_mp3(part_file) + pause
+                      if len(combined) > 0:
+                          combined.export(out_path, format="mp3", bitrate="96k")
+                  else:
+                      text = (item.get(key) or item.get("simp") or "").strip()
+                      if not text:
+                          return "skip"
+                      role = item.get("role", "news")
+                      voice = VOICES[accent].get(role, VOICES[accent]["news"])
+                      await synth_to_file(text, voice, out_path)
+                  return "new"
+              except Exception as e:
+                  print(f"FAIL {out_path}: {e}")
+                  return "fail"
+
+          async def main():
+              sem = asyncio.Semaphore(4)
+              async def bounded(item, accent):
+                  async with sem:
+                      return await process_item(item, accent)
+              tasks = [bounded(it, acc) for it in manifest for acc in ("cn", "tw")]
+              results = await asyncio.gather(*tasks)
+              print(f"Xong: {results.count('new')} mới, {results.count('skip')} đã có, {results.count('fail')} lỗi.")
+
+          asyncio.run(main())
+          EOF
+
+      - name: Commit & Push generated MP3s
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add audio/
+          git diff --staged --quiet || git commit -m "Generate HSK 7-9 multi-voice neural audio"
+          git push
